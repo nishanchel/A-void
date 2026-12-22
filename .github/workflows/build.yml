@@ -1,0 +1,128 @@
+name: Build Android APK
+
+# Upload this file as .github/workflows/build.yml and upload the project .zip as-is to the repo root.
+# The workflow unzips it, builds a signed release APK and publishes it as an artifact.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          ZIP=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Using $ZIP"
+            rm -rf _project && mkdir _project
+            unzip -q "$ZIP" -d _project
+            CFG=$(find _project -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)
+          else
+            echo "No zip in repo root - using files already in the repo"
+            CFG=$(find . -maxdepth 3 -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)
+          fi
+          [ -n "$CFG" ] || { echo "capacitor.config.json not found - is the project zip in the repo root?"; exit 1; }
+          PROJ=$(cd "$(dirname "$CFG")" && pwd)
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "Project folder: $PROJ"
+          ls -la "$PROJ"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sanity-check the web app
+        run: |
+          cd "$PROJ"
+          test -f www/js/vendor/three.bundle.js || { echo "Missing Three.js bundle"; exit 1; }
+          test -d www/img/tex && test -d www/img/items && test -f www/media/splash.mp4 || { echo "Missing baked textures, item previews or splash video"; exit 1; }
+          test -f resources/brand/ic_launcher_foreground.png || { echo "Missing brand icon pack"; exit 1; }
+          for f in www/js/*.js; do node --check "$f"; done
+          echo "JavaScript OK"
+
+      - name: Install JS dependencies
+        run: cd "$PROJ" && npm install --no-audit --no-fund
+
+      - name: Generate Android project
+        run: cd "$PROJ" && npx cap add android
+
+      - name: Apply app icon + splash
+        run: |
+          cd "$PROJ"
+          python3 -m pip install --quiet pillow
+          python3 tools/apply_icons.py
+
+      - name: Patch Android project (version, system bars, release signing)
+        run: cd "$PROJ" && python3 tools/patch_android.py
+
+      - name: Load signing key from repository secrets
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Signing secrets are missing. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/avoid.jks"
+          {
+            echo "AVOID_KEYSTORE=$RUNNER_TEMP/avoid.jks"
+            echo "AVOID_STORE_PASSWORD=$KS_PASS"
+            echo "AVOID_KEY_ALIAS=$KEY_ALIAS"
+            echo "AVOID_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+          echo "Signing key loaded from secrets"
+
+      - name: Sync web assets
+        run: cd "$PROJ" && npx cap sync android
+
+      - name: Build signed release APK
+        run: |
+          cd "$PROJ/android"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Verify signature + name the APK
+        run: |
+          mkdir -p dist
+          APK=$(ls "$PROJ"/android/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK" dist/A-VOID.apk
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs dist/A-VOID.apk | head -n 5
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: A-VOID-apk
+          path: dist/A-VOID.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/A-VOID.apk
